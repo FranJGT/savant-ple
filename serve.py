@@ -66,6 +66,9 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
+# the final verifier may only inspect the work, and at most this many turns
+VERIFY_TOOLS = ("bash", "read_file")
+VERIFIER_STEPS = 12
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
@@ -133,15 +136,21 @@ SYSTEM = """You are an expert engineer working on a task in a Linux container. Y
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
 
 How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+- Read the whole task first, then inventory and open the files you were given before choosing an approach. Every \
+number you report must come from a file or from a computation, never from memory.
+- Keep a short plan and status in {workdir}/.savant-plan.md (it is not a deliverable): the required deliverables \
+with exact paths and formats, what you have done, and what remains. Update it after each milestone.
+- Work in small, verified steps. Compute numbers with code rather than by hand, and check units and magnitudes.
+- When the task says how the result is checked (a time limit, a format, a test, a schema), check it that way \
+yourself before you finish.
+- Write each deliverable exactly where, under the exact name, and in the format the task asks for. Write a first \
+version early, then improve it. If it is an archive, match the required internal structure exactly.
+- Produce office and binary formats (docx, xlsx, pdf, ifc, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+- When the task offers its own tools (the MCP functions), use them for anything the project apps own (documents, \
+spreadsheets, email, CAD): the grader may read the app's data store rather than a file you write directly.
+- Budget your time: explore, draft every deliverable, then refine. The time left is shown after each tool result.
+- Before you finish, open every deliverable again and check that it is complete, readable, and matches the request.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
@@ -159,6 +168,12 @@ to run it.
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
 its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+
+VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task and the engineer's \
+summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check it against \
+the task: the exact path, the format, every part the task asks for, and the key numbers, recomputed. Do not create or \
+change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a \
+numbered list of the gaps, each one specific enough to fix."""
 
 
 def tool(
@@ -819,6 +834,8 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    # final verification turns still allowed before the run may finish
+    self.verify_rounds = int(os.environ.get("VERIFY_ROUNDS", "1"))
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -885,7 +902,23 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
-          return text or self.session.final_message
+          text = text or self.session.final_message
+          if self.verify_rounds > 0 and visible(text):
+            # An independent verifier inspects the deliverables before the run
+            # may finish; its findings open one more fix round.
+            self.verify_rounds -= 1
+            issues = await self.verify(text)
+            if issues:
+              self.messages.append({
+                  "role": "user",
+                  "content": (
+                      "An independent verifier inspected your deliverables and"
+                      " found these issues:\n"
+                      f"{issues}\nFix them, then finish with your summary."
+                  ),
+              })
+              continue
+          return text
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
             "role": "user",
@@ -896,12 +929,16 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
-      for call, args in zip(reply.calls.values(), arguments):
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
+      calls = list(reply.calls.values())
+      # Independent tool calls of one turn run at the same time; the protocol
+      # accepts up to 8 concurrent requests and queues the rest.
+      results = await asyncio.gather(*[
+          self.run_tool(call["name"], args)
+          if isinstance(args, dict)
+          else asyncio.sleep(0, result=args)
+          for call, args in zip(calls, arguments)
+      ])
+      for call, args, result in zip(calls, arguments, results):
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -915,6 +952,64 @@ class Agent:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def verify(self, summary: str) -> str | None:
+    """Runs an independent, read-only verifier conversation over the work.
+
+    Args:
+      summary: The agent's final summary of what it delivered.
+
+    Returns:
+      `None` when the verifier passes (or cannot run), or its numbered list of
+      issues.
+    """
+    left = self.session.time_left()
+    if left is not None and left < 600:
+      return None
+    # the verifier may use at most an eighth of what is left
+    deadline = None if left is None else left - max(120, left / 8)
+    tools = [t for t in self.tools if t["function"]["name"] in VERIFY_TOOLS]
+    messages = [
+        {
+            "role": "system",
+            "content": VERIFIER.format(workdir=self.session.workdir),
+        },
+        {
+            "role": "user",
+            "content": (
+                self.session.instruction
+                + "\n\n---\nThe engineer's summary of what was delivered:\n"
+                + summary
+            ),
+        },
+    ]
+    answer = ""
+    for _ in range(VERIFIER_STEPS):
+      if deadline is not None and (self.session.time_left() or 0) <= deadline:
+        return None
+      try:
+        reply = await self.stream(messages, "auto", 120, tools=tools)
+      except (openai.OpenAIError, StreamCut, CutOff, asyncio.TimeoutError):
+        return None
+      await self.report(reply)
+      answer = visible(reply.text) or answer
+      if not reply.calls:
+        break
+      messages.append(reply.message())
+      args = [parse_arguments(call) for call in reply.calls.values()]
+      for call, call_args in zip(reply.calls.values(), args):
+        result = (
+            await self.run_tool(call["name"], call_args)
+            if isinstance(call_args, dict)
+            and call["name"] in VERIFY_TOOLS
+            else "error: the verifier may only read files"
+        )
+        messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+    if answer.strip().strip(".").upper() == "PASS":
+      return None
+    return answer or "the verifier did not report a result"
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1315,6 +1410,7 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      tools: list[dict[str, Any]] | None = None,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -1326,6 +1422,8 @@ class Agent:
       tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
       reserve: Seconds to hold back before the session deadline.
       head: Prefix text from an earlier truncated response, or `None`.
+      tools: Tool definitions for this call; the agent's own tools when
+        `None`.
 
     Returns:
       The accumulated `Reply` instance.
@@ -1340,12 +1438,12 @@ class Agent:
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(reply, messages, tool_choice, tools)
         return
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
-          tools=self.tools,
+          tools=self.tools if tools is None else tools,
           tool_choice=tool_choice,
           stream=True,
           stream_options={"include_usage": True},
@@ -1397,7 +1495,11 @@ class Agent:
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      tools: list[dict[str, Any]] | None = None,
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -1411,6 +1513,8 @@ class Agent:
       reply: The `Reply` to populate as events arrive.
       messages: Conversation message list to send.
       tool_choice: `"auto"` or `"none"`.
+      tools: Tool definitions for this call; the agent's own tools when
+        `None`.
 
     Raises:
       StreamCut: If the stream reports a transient error.
@@ -1422,7 +1526,7 @@ class Agent:
         input=response_input(messages),
         tools=[
             {"type": "function", **t["function"], "strict": False}
-            for t in self.tools
+            for t in (self.tools if tools is None else tools)
         ],
         tool_choice=tool_choice,
         stream=True,
