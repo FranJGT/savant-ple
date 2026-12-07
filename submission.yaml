@@ -19,7 +19,8 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# gpt-oss 120B's context window is 131,072 tokens: compact the prompt at 90,000, which leaves room for the default
-# 32,000-token reply (raise it for a model with a larger window)
+# Claude Opus 5.5 has a 1M-token context window: compact at 300,000 tokens,
+# which keeps most of a long engineering task verbatim while leaving room for
+# the 32,000-token reply.
 env:
-  COMPACT_AT_TOKENS: "90000"
+  COMPACT_AT_TOKENS: "300000"
