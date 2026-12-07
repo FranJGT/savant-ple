@@ -95,6 +95,19 @@ PROMPT_RE = re.compile(
     re.I,
 )
 MIN_OUTPUT = 1024  # the fewest output tokens to ask for
+# consecutive read-only tool calls after which the agent is told to write a
+# first deliverable draft (an early draft scores, a perfect plan does not)
+DRAFT_NUDGE_STREAK = 30
+DRAFT_NUDGE = """You have spent the last {n} tool calls only reading and exploring, with no deliverable written. Stop \
+exploring now and write a first complete version of every required deliverable (write_file, edit_file, or a command \
+that creates it). You can refine it afterwards; an imperfect file on disk scores, an empty one does not."""
+# bash commands that only inspect the container
+INSPECT_COMMANDS = frozenset({
+    "ls", "cat", "find", "grep", "rg", "head", "tail", "wc", "file", "tree",
+    "du", "df", "stat", "pdfinfo", "less", "more", "sort", "uniq", "od", "xxd",
+    "strings", "jq", "cut", "awk", "sed", "echo", "pwd", "which", "type",
+    "env", "printenv", "uname", "whoami", "md5sum", "sha256sum", "diff", "comm",
+})
 # characters an unread tool result keeps, however full the context
 UNREAD_KEEP = 600
 # tokens left free in the window, since tokenizers count a little differently
@@ -836,6 +849,9 @@ class Agent:
     self.finish_margin = FINISH_MARGIN_SEC
     # final verification turns still allowed before the run may finish
     self.verify_rounds = int(os.environ.get("VERIFY_ROUNDS", "1"))
+    # consecutive read-only tool calls, and the streak that triggers a nudge
+    self.read_streak = 0
+    self.draft_nudge = DRAFT_NUDGE_STREAK
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -947,6 +963,21 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      streak = (
+          self.read_streak + len(calls)
+          if all(self.inspects(c, a) for c, a in zip(calls, arguments))
+          else 0
+      )
+      if streak >= self.draft_nudge:
+        # exploring without delivering is the failure this stops; the next
+        # nudge needs twice as many calls
+        self.messages.append({
+            "role": "user",
+            "content": DRAFT_NUDGE.format(n=streak),
+        })
+        self.draft_nudge *= 2
+        streak = 0
+      self.read_streak = streak
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
@@ -1600,6 +1631,33 @@ class Agent:
     await self.session.usage(
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
+
+  @staticmethod
+  def inspects(call: dict[str, Any], args: Any) -> bool:
+    """Whether one tool call only reads the task container.
+
+    Args:
+      call: Tool call dictionary with a `name`.
+      args: Parsed arguments of the call.
+
+    Returns:
+      `True` for `read_file` and for bash commands made only of inspection
+      commands (ls, cat, grep, cd, ...).
+    """
+    if call["name"] == "read_file":
+      return True
+    if call["name"] != "bash" or not isinstance(args, dict):
+      return False
+    for segment in re.split(r"&&|\|\||\||;", str(args.get("command", ""))):
+      words = segment.strip().split()
+      if words and words[0] in ("sudo", "time"):
+        words = words[1:]
+      if ">" in segment or (words and words[0] == "tee"):
+        return False  # a redirection writes a file
+      if not words or words[0] == "cd" or words[0] in INSPECT_COMMANDS:
+        continue
+      return False
+    return True
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
